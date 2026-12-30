@@ -1,0 +1,1005 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <driver/uart.h>
+#include <driver/gpio.h>
+#include <soc/uart_reg.h>
+#include <array>
+#include <cstring>
+
+// --- PIN-DEFINITIONEN CYD DUAL-USB ---
+#define JETI_PIN 22          // Bidirektionale 1-Wire Jeti-Leitung (CN1 Pin 2)
+#define JETI_BAUD 9750       // Jeti Duplex Baudrate (~102.5 us pro Bit)
+#define SERVO_PIN 27         // PWM-Ausgang Servotester (CN1 Pin 3)
+
+// Touch Pins (separater SPI Bus beim Dual-USB CYD)
+#define XPT2046_IRQ 36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK 25
+#define XPT2046_CS 33
+
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+TFT_eSPI tft = TFT_eSPI();
+
+// --- JETI TASTENCODES ---
+#define JETI_KEY_NONE  0xF0
+#define JETI_KEY_UP    0xD0
+#define JETI_KEY_DOWN  0xB0
+#define JETI_KEY_LEFT  0x70
+#define JETI_KEY_RIGHT 0xE0
+
+volatile uint8_t pendingKey = JETI_KEY_NONE;
+volatile uint32_t keyHoldUntil = 0;
+
+// --- MULTITOOL MODI ---
+enum ToolMode {
+  MODE_JETIBOX = 0,
+  MODE_TELEMETRY = 1,
+  MODE_MINMAX = 2,
+  MODE_MONITOR = 3,
+  MODE_SERVO = 4
+};
+ToolMode currentMode = MODE_JETIBOX;
+
+// --- VARIABLEN SERVOTESTER ---
+int servoPulseUs = 1500;
+bool servoSweep = false;
+int servoSweepDir = 15;
+uint32_t lastSweepTick = 0;
+
+// --- VARIABLEN SBUS DECODER ---
+uint16_t sbusChannels[16] = {0};
+bool sbusFailsafe = false;
+bool sbusFrameLost = false;
+uint32_t sbusFrameCount = 0;
+
+
+// --- VARIABLEN SERIAL MONITOR ---
+const uint32_t monBauds[4] = {9600, 57600, 115200, 100000};
+const char* monLabels[4]   = {"9600 8N1", "57600 8N1", "115200 8N1", "100k 8E2 (SBUS)"};
+uint8_t monBaudIdx = 2; // Startwert: 115200
+bool monHexView = true;
+uint32_t monByteCount = 0;
+char monPreview[180] = {0};
+uint8_t monPreviewLen = 0;
+bool monPaused = false;
+
+// --- DATENSTRUKTUREN FÜR DASHBOARD ---
+struct ExSensorItem {
+  bool active = false;
+  bool isTextValue = false;
+  std::array<char, 16> label{};
+  std::array<char, 8> unit{};
+  std::array<char, 20> textVal{};
+  float value = 0.0f;
+  float minVal = 999999.0f;
+  float maxVal = -999999.0f;
+  uint8_t decimals = 0;
+  uint32_t lastUpdate = 0;
+};
+
+#define MAX_EX_ITEMS 16
+std::array<ExSensorItem, MAX_EX_ITEMS> exItems{};
+std::array<char, 17> sensorName = {"JETI EX"};
+
+std::array<char, 17> jbLine1 = {"Warte auf Jeti.."};
+std::array<char, 17> jbLine2 = {"                "};
+bool jbUpdated = true;
+bool exUpdated = false;
+bool fullRedraw = true;
+
+portMUX_TYPE jetiMux = portMUX_INITIALIZER_UNLOCKED;
+
+// =========================================================================
+// JETIBOX TASTEN-QUITTUNG SENDEN (1:1 UNVERÄNDERTER ORIGINAL-CODE)
+// =========================================================================
+void replyJetiKey(uint8_t keyByte) {
+  pinMatrixInDetach(U2RXD_IN_IDX, false, false);
+
+  gpio_set_direction((gpio_num_t)JETI_PIN, GPIO_MODE_INPUT);
+  gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+  GPIO.out_w1tc = (1 << JETI_PIN);
+
+  // Exakt 2 ms warten für REX-Empfänger Umschaltzeit
+  delayMicroseconds(2000);
+
+  uint8_t ones = __builtin_popcount(keyByte);
+  bool oddParityBit = (ones % 2 == 0);
+
+  portENTER_CRITICAL(&jetiMux);
+  int64_t t = esp_timer_get_time();
+
+  // Startbit (0 -> GND)
+  GPIO.enable_w1ts = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 104);
+
+  // 8 Datenbits (LSB first)
+  for (int i = 0; i < 8; i++) {
+    t += 104;
+    if ((keyByte >> i) & 1) GPIO.enable_w1tc = (1 << JETI_PIN);
+    else                    GPIO.enable_w1ts = (1 << JETI_PIN);
+    while (esp_timer_get_time() - t < 104);
+  }
+
+  // 9. Datenbit = IMMER 0 (Steuerbyte-Kennung -> GND)
+  t += 104;
+  GPIO.enable_w1ts = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 104);
+
+  // 10. Bit = Odd-Parity-Bit
+  t += 104;
+  if (oddParityBit) GPIO.enable_w1tc = (1 << JETI_PIN);
+  else              GPIO.enable_w1ts = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 104);
+
+  // 2 Stopbits (1 -> High-Z / Pullup)
+  t += 104;
+  GPIO.enable_w1tc = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 208);
+
+  portEXIT_CRITICAL(&jetiMux);
+
+  pinMatrixInAttach(JETI_PIN, U2RXD_IN_IDX, false);
+  while (Serial2.available()) Serial2.read();
+}
+
+// =========================================================================
+// JETI EX PROTOKOLL PARSER (MIT EXAKTER JETI-EX V2 ENTSCHLÜSSELUNG)
+// =========================================================================
+void parseExPacket(const uint8_t *rawBuf, uint8_t totalLen) {
+  if (totalLen < 10) return;
+
+  uint8_t exbuf[64];
+  if (totalLen > sizeof(exbuf)) return;
+  memcpy(exbuf, rawBuf, totalLen);
+
+  uint8_t n = totalLen - 1; // Index des CRC-Bytes
+
+  // Wenn Byte 1 == 0x2F (Jeti EX v2 Standard mit Crypto-Header): exakt entschlüsseln!
+  if (exbuf[1] == 0x2F) {
+    uint8_t cryptcode[4] = { 0x52, 0x1C, 0x6C, 0x23 };
+    uint8_t key = exbuf[7];
+
+    // Rückwärts zu jeti_crypt() entschlüsseln:
+    for (uint8_t i = 9; i < n; i++) {
+      if (key & 0x02)
+        exbuf[i] ^= 0x3F;
+      exbuf[i] = exbuf[i] ^ key ^ (cryptcode[i % 4] + ((i % 2) ? ((i - 8) & 0xFC) : 0));
+    }
+
+    exbuf[9] ^= 32;
+    if (!(exbuf[2] & 0x02))
+      exbuf[8] ^= 0x3F;
+    exbuf[8] = exbuf[8] ^ key ^ 0x6D;
+  }
+
+  // Bei EX v2 (0x2F) liegt der Pakettyp in exbuf[2] (0x00 = Text, 0x40 = Daten) und Payload ab exbuf[8]
+  uint8_t typeByte = (exbuf[1] == 0x2F) ? exbuf[2] : exbuf[1];
+  uint8_t packetType = (typeByte >> 6) & 0x03;
+  uint8_t startOffset = (exbuf[1] == 0x2F) ? 8 : 6;
+
+  // Typ 0: Text-Beschreibung (Sensorname bei ID=0 & Labels/Einheiten ab ID=1)
+  // Typ 0: Text-Beschreibung (Sensorname bei ID=0 & Labels/Einheiten ab ID=1)
+  if (packetType == 0) {
+    uint8_t id = exbuf[startOffset];
+    uint8_t lenName = (exbuf[startOffset + 1] >> 3) & 0x1F;
+    uint8_t lenUnit = exbuf[startOffset + 1] & 0x07;
+
+    if (startOffset + 2 + lenName + lenUnit <= n) {
+   if (id == 0) {
+     uint8_t copyLen = min((int)lenName, 15);
+     memcpy(sensorName.data(), exbuf + startOffset + 2, copyLen);
+     sensorName.at(copyLen) = '\0';
+   }
+
+      else if (id < MAX_EX_ITEMS) {
+        exItems.at(id).active = true;
+        uint8_t lLen = min((int)lenName, 11);
+        memcpy(exItems.at(id).label.data(), exbuf + startOffset + 2, lLen);
+        exItems.at(id).label.at(lLen) = '\0';
+
+        // Einheit kopieren und Grad-Symbol (° / Sonderzeichen) herausfiltern
+        uint8_t uPos = 0;
+        for (uint8_t k = 0; k < lenUnit && uPos < 5; k++) {
+          uint8_t ch = exbuf[startOffset + 2 + lenName + k];
+          if (ch >= 32 && ch <= 126) {
+            exItems.at(id).unit.at(uPos++) = (char)ch;
+          }
+        }
+        exItems.at(id).unit.at(uPos) = '\0';
+      }
+      exUpdated = true;
+    }
+  }
+
+  // Typ 1: Live-Messwerte (TYPE_6b, 14b, 22b, DT, 30b, GPS)
+  else if (packetType == 1) {
+    uint8_t pos = startOffset;
+    while (pos < n) {
+      uint8_t id = (exbuf[pos] >> 4) & 0x0F;
+      uint8_t dataType = exbuf[pos] & 0x0F;
+      pos++;
+
+      if (id == 0 && pos < n) {
+        id = exbuf[pos++];
+      }
+
+      int32_t rawVal = 0;
+      uint8_t decPlaces = 0;
+      bool valid = false;
+      bool isSpecialText = false;
+      char specialBuf[20] = {0};
+
+      // TYPE_6b (0)
+      if (dataType == 0 && pos < n) {
+        uint8_t b0 = exbuf[pos++];
+        decPlaces = (b0 >> 5) & 0x03;
+        rawVal = b0 & 0x1F;
+        if (b0 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      // TYPE_14b (1)
+      else if (dataType == 1 && pos + 1 < n) {
+        uint8_t b0 = exbuf[pos++];
+        uint8_t b1 = exbuf[pos++];
+        decPlaces = (b1 >> 5) & 0x03;
+        rawVal = ((b1 & 0x1F) << 8) | b0;
+        if (b1 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      // TYPE_22b (4)
+      else if (dataType == 4 && pos + 2 < n) {
+        uint8_t b0 = exbuf[pos++];
+        uint8_t b1 = exbuf[pos++];
+        uint8_t b2 = exbuf[pos++];
+        decPlaces = (b2 >> 5) & 0x03;
+        rawVal = ((int32_t)(b2 & 0x1F) << 16) | ((int32_t)b1 << 8) | b0;
+        if (b2 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      // TYPE_DT (5): Datum oder Uhrzeit
+      else if (dataType == 5 && pos + 2 < n) {
+        uint8_t b0 = exbuf[pos++];
+        uint8_t b1 = exbuf[pos++];
+        uint8_t b2 = exbuf[pos++];
+        if (b2 & 0x20) {
+          snprintf(specialBuf, sizeof(specialBuf), "%02d.%02d.%02d", b2 & 0x1F, b1, b0);
+        } else {
+          snprintf(specialBuf, sizeof(specialBuf), "%02d:%02d:%02d", b2 & 0x1F, b1, b0);
+        }
+        isSpecialText = true;
+        valid = true;
+      }
+      // TYPE_30b (8)
+      else if (dataType == 8 && pos + 3 < n) {
+        uint8_t b0 = exbuf[pos++];
+        uint8_t b1 = exbuf[pos++];
+        uint8_t b2 = exbuf[pos++];
+        uint8_t b3 = exbuf[pos++];
+        decPlaces = (b3 >> 5) & 0x03;
+        rawVal = ((int32_t)(b3 & 0x1F) << 24) | ((int32_t)b2 << 16) | ((int32_t)b1 << 8) | b0;
+        if (b3 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      // TYPE_GPS (9): Koordinaten
+      else if (dataType == 9 && pos + 3 < n) {
+        uint8_t b0 = exbuf[pos++];
+        uint8_t b1 = exbuf[pos++];
+        uint8_t b2 = exbuf[pos++];
+        uint8_t b3 = exbuf[pos++];
+        uint16_t deg = ((uint16_t)(b3 & 0x01) << 8) | b2;
+        uint16_t min16 = ((uint16_t)b1 << 8) | b0;
+        float minDec = min16 / 1000.0f;
+        bool isLon = (b3 & 0x20);
+        bool isNeg = (b3 & 0x40);
+        char dir = isLon ? (isNeg ? 'W' : 'E') : (isNeg ? 'S' : 'N');
+        snprintf(specialBuf, sizeof(specialBuf), "%c%d %.2f'", dir, deg, minDec);
+        isSpecialText = true;
+        valid = true;
+      }
+      else {
+        break;
+      }
+
+      if (valid && id < MAX_EX_ITEMS) {
+        exItems.at(id).active = true;
+        exItems.at(id).lastUpdate = millis();
+
+        if (isSpecialText) {
+          exItems.at(id).isTextValue = true;
+          strncpy(exItems.at(id).textVal.data(), specialBuf, 19);
+          exItems.at(id).textVal.at(19) = '\0';
+        } else {
+          exItems.at(id).isTextValue = false;
+          float divider = 1.0f;
+          for (uint8_t d = 0; d < decPlaces; d++) divider *= 10.0f;
+
+          float val = (float)rawVal / divider;
+          exItems.at(id).decimals = decPlaces;
+          exItems.at(id).value = val;
+          if (val < exItems.at(id).minVal) exItems.at(id).minVal = val;
+          if (val > exItems.at(id).maxVal) exItems.at(id).maxVal = val;
+        }
+
+        if (exItems.at(id).label.at(0) == '\0') {
+          snprintf(exItems.at(id).label.data(), exItems.at(id).label.size(), "Wert %d", id);
+        }
+        exUpdated = true;
+      }
+    }
+  }
+}
+// =========================================================================
+// JETI STREAM AUS HARDWARE-UART LESEN (MIT EX V2 LÄNGEN-ERKENNUNG)
+// =========================================================================
+void processJetiSerial() {
+  static std::array<char, 34> textBuf{};
+  static uint8_t textPos = 0;
+  static bool readingText = false;
+
+  static std::array<uint8_t, 64> exBuf{};
+  static uint8_t exIdx = 0;
+  static uint8_t expectedExLen = 0;
+  static bool readingEx = false;
+
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+
+    // 1. JETIBOX TEXT START (0xFE)
+    if (b == 0xFE) {
+      readingText = true;
+      readingEx = false;
+      textPos = 0;
+      continue;
+    }
+
+    // 2. JETIBOX TEXT ENDE (0xFF) -> SOFORT TASTENCODE ANTWORTEN!
+    if (b == 0xFF && readingText) {
+      readingText = false;
+
+      uint8_t keyToSend = (millis() < keyHoldUntil) ? pendingKey : JETI_KEY_NONE;
+      replyJetiKey(keyToSend);
+
+      if (textPos >= 32) {
+        memcpy(jbLine1.data(), textBuf.data(), 16);
+        jbLine1.back() = '\0';
+        memcpy(jbLine2.data(), textBuf.data() + 16, 16);
+        jbLine2.back() = '\0';
+        jbUpdated = true;
+      }
+      continue;
+    }
+
+    // 3. JETIBOX TEXT ZEICHEN
+    if (readingText) {
+      if (textPos < 32) {
+        if (b == 0x7E) textBuf.at(textPos++) = '>';
+        else if (b == 0x7F) textBuf.at(textPos++) = '<';
+        else textBuf.at(textPos++) = (b >= 32 && b <= 126) ? (char)b : ' ';
+      }
+      continue;
+    }
+
+    // 4. JETI EX FRAME START (0x7E)
+    if (b == 0x7E && !readingEx) {
+      readingEx = true;
+      exIdx = 0;
+      expectedExLen = 0;
+      exBuf.at(exIdx++) = b;
+      continue;
+    }
+
+    // 5. JETI EX FRAME BYTES SAMMELN
+    if (readingEx) {
+      if (exIdx == 1 && b == 0x7E) {
+        continue;
+      }
+      if (exIdx < exBuf.size()) {
+        exBuf.at(exIdx++) = b;
+
+        // Bei 0x2F (EX v2) steht die Länge in Byte 2 (exbuf[2] & 0x3F) + 3 Bytes (0x7E, 0x2F, CRC)
+        if (exIdx == 2 && b != 0x2F) {
+          expectedExLen = (b & 0x3F) + 2;
+        } else if (exIdx == 3 && exBuf[1] == 0x2F) {
+          expectedExLen = (b & 0x3F) + 3;
+        }
+
+        if (expectedExLen > 0 && exIdx >= expectedExLen) {
+          parseExPacket(exBuf.data(), exIdx);
+          readingEx = false;
+          exIdx = 0;
+        }
+      } else {
+        readingEx = false;
+        exIdx = 0;
+      }
+    }
+  }
+}
+// =========================================================================
+// UI & DISPLAY ZEICHNEN (FLACKERFREI, 320x240 QUERFORMAT)
+// =========================================================================
+void resetMinMax() {
+for (auto &item : exItems) {
+if (item.active) {
+item.minVal = item.value;
+item.maxVal = item.value;
+}
+}
+fullRedraw = true;
+}
+
+void applySerial2Mode() {
+  Serial2.end();
+  delay(10);
+  if (currentMode == MODE_MONITOR) {
+    uint32_t cfg = (monBaudIdx == 3) ? SERIAL_8E2 : SERIAL_8N1;
+    bool invert = (monBaudIdx == 3); // SBUS (100k 8E2) ist standardmäßig invertiert
+    Serial2.begin(monBauds[monBaudIdx], cfg, JETI_PIN, -1, invert);
+    gpio_set_pull_mode((gpio_num_t)JETI_PIN, invert ? GPIO_PULLDOWN_ONLY : GPIO_PULLUP_ONLY);
+  } else {
+    Serial2.begin(JETI_BAUD, SERIAL_8O2, JETI_PIN, -1);
+    CLEAR_PERI_REG_MASK(UART_CONF0_REG(2), UART_ERR_WR_MASK);
+    gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+  }
+}
+
+void processMonitorSerial() {
+  static uint8_t sbusBuf[25];
+  static uint8_t sbusIdx = 0;
+  static uint32_t lastSbusByteMs = 0;
+
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+    if (monPaused) continue;
+
+    Serial.write(b);
+    monByteCount++;
+
+    // --- SBUS 25-BYTE FRAME DECODER (nur bei 100k 8E2) ---
+    if (monBaudIdx == 3) {
+      if (millis() - lastSbusByteMs > 4) sbusIdx = 0; // Frame-Sync über Pause (>4 ms)
+      lastSbusByteMs = millis();
+
+      if (sbusIdx == 0 && b != 0x0F) {
+        // Auf SBUS-Startbyte 0x0F warten
+      } else if (sbusIdx < 25) {
+        sbusBuf[sbusIdx++] = b;
+        if (sbusIdx == 25) {
+          sbusIdx = 0;
+          if (sbusBuf[0] == 0x0F && (sbusBuf[24] == 0x00 || (sbusBuf[24] & 0x0F) == 0x04)) {
+            sbusChannels[0]  = ((sbusBuf[1]       | sbusBuf[2]  << 8) & 0x07FF);
+            sbusChannels[1]  = ((sbusBuf[2]  >> 3 | sbusBuf[3]  << 5) & 0x07FF);
+            sbusChannels[2]  = ((sbusBuf[3]  >> 6 | sbusBuf[4]  << 2 | sbusBuf[5] << 10) & 0x07FF);
+            sbusChannels[3]  = ((sbusBuf[5]  >> 1 | sbusBuf[6]  << 7) & 0x07FF);
+            sbusChannels[4]  = ((sbusBuf[6]  >> 4 | sbusBuf[7]  << 4) & 0x07FF);
+            sbusChannels[5]  = ((sbusBuf[7]  >> 7 | sbusBuf[8]  << 1 | sbusBuf[9] << 9) & 0x07FF);
+            sbusChannels[6]  = ((sbusBuf[9]  >> 2 | sbusBuf[10] << 6) & 0x07FF);
+            sbusChannels[7]  = ((sbusBuf[10] >> 5 | sbusBuf[11] << 3) & 0x07FF);
+            sbusChannels[8]  = ((sbusBuf[12]      | sbusBuf[13] << 8) & 0x07FF);
+            sbusChannels[9]  = ((sbusBuf[13] >> 3 | sbusBuf[14] << 5) & 0x07FF);
+            sbusChannels[10] = ((sbusBuf[14] >> 6 | sbusBuf[15] << 2 | sbusBuf[16] << 10) & 0x07FF);
+            sbusChannels[11] = ((sbusBuf[16] >> 1 | sbusBuf[17] << 7) & 0x07FF);
+            sbusChannels[12] = ((sbusBuf[17] >> 4 | sbusBuf[18] << 4) & 0x07FF);
+            sbusChannels[13] = ((sbusBuf[18] >> 7 | sbusBuf[19] << 1 | sbusBuf[20] << 9) & 0x07FF);
+            sbusChannels[14] = ((sbusBuf[20] >> 2 | sbusBuf[21] << 6) & 0x07FF);
+            sbusChannels[15] = ((sbusBuf[21] >> 5 | sbusBuf[22] << 3) & 0x07FF);
+
+            sbusFrameLost = (sbusBuf[23] & 0x04) != 0;
+            sbusFailsafe  = (sbusBuf[23] & 0x08) != 0;
+            sbusFrameCount++;
+          }
+        }
+      }
+    }
+
+    // --- HEX/ASCII LOG-PUFFER (für 9600 / 57600 / 115200) ---
+    if (monPreviewLen > 120) {
+      memmove(monPreview, monPreview + 24, monPreviewLen - 24);
+      monPreviewLen -= 24;
+      monPreview[monPreviewLen] = '\0';
+    }
+    if (monHexView) {
+      char hexStr[5];
+      snprintf(hexStr, sizeof(hexStr), "%02X ", b);
+      if (monPreviewLen + 3 < sizeof(monPreview)) {
+        strcat(monPreview, hexStr);
+        monPreviewLen += 3;
+      }
+    } else {
+      char c = (b >= 32 && b <= 126) ? (char)b : '.';
+      if (monPreviewLen + 1 < sizeof(monPreview)) {
+        monPreview[monPreviewLen++] = c;
+        monPreview[monPreviewLen] = '\0';
+      }
+    }
+  }
+}
+
+
+
+void setupServoPwm() {
+  #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    ledcAttach(SERVO_PIN, 50, 16);
+  #else
+    ledcSetup(0, 50, 16);
+    ledcAttachPin(SERVO_PIN, 0);
+  #endif
+}
+
+void setServoMicroseconds(int us) {
+  servoPulseUs = constrain(us, 800, 2200);
+  uint32_t duty = (uint32_t)((servoPulseUs / 20000.0f) * 65535.0f);
+  #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    ledcWrite(SERVO_PIN, duty);
+  #else
+    ledcWrite(0, duty);
+  #endif
+}
+
+
+void drawHeader() {
+tft.fillRect(0, 0, 320, 28, TFT_NAVY);
+tft.setTextColor(TFT_WHITE, TFT_NAVY);
+tft.setTextSize(2);
+tft.setCursor(8, 6);
+tft.print(sensorName.data());
+tft.fillRoundRect(215, 3, 100, 22, 4, TFT_DARKCYAN);
+tft.setTextColor(TFT_WHITE, TFT_DARKCYAN);
+tft.setTextSize(1);
+tft.setCursor(224, 10);
+if (currentMode == MODE_JETIBOX)   tft.print("MODUS: BOX >");
+if (currentMode == MODE_TELEMETRY) tft.print("MODUS: EX  >");
+if (currentMode == MODE_MINMAX)    tft.print("MODUS: MAX >");
+if (currentMode == MODE_MONITOR)   tft.print("MODUS: MON >");
+if (currentMode == MODE_SERVO)     tft.print("MODUS: SERVO >");
+}
+void drawJetiBoxButtons() {
+const char* labels[4] = {"< LEFT", "DOWN v", "UP ^", "RIGHT >"};
+for (int i = 0; i < 4; i++) {
+int x = 6 + i * 78;
+tft.fillRoundRect(x, 185, 73, 48, 6, TFT_DARKGREY);
+tft.drawRoundRect(x, 185, 73, 48, 6, TFT_WHITE);
+tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+tft.setTextSize(1);
+tft.setCursor(x + 12, 205);
+tft.print(labels[i]);
+}
+}
+
+
+
+void drawUI() {
+  static std::array<char, 17> lastLine1{};
+  static std::array<char, 17> lastLine2{};
+  static std::array<std::array<char, 24>, MAX_EX_ITEMS> lastExStr{};
+  static bool tilesDrawn = false;
+
+  if (fullRedraw) {
+    tft.fillScreen(TFT_BLACK);
+    drawHeader();
+    lastLine1.fill('\0');
+    lastLine2.fill('\0');
+    for (auto &s : lastExStr) s.fill('\0');
+    tilesDrawn = false;
+
+    if (currentMode == MODE_JETIBOX) {
+      tft.drawRoundRect(10, 36, 300, 76, 6, TFT_GREEN);
+      drawJetiBoxButtons();
+    } else if (currentMode == MODE_MINMAX) {
+      tft.fillRoundRect(220, 205, 92, 28, 5, TFT_MAROON);
+      tft.setTextColor(TFT_WHITE, TFT_MAROON);
+      tft.setTextSize(1);
+      tft.setCursor(235, 215);
+      tft.print("RESET MIN/MAX");
+
+    }
+    
+     else if (currentMode == MODE_MONITOR) {
+      tft.fillRoundRect(8, 34, 185, 32, 5, TFT_DARKGREEN);
+      tft.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+      tft.setTextSize(1);
+      tft.setCursor(16, 46);
+      tft.printf("BAUD: %s", monLabels[monBaudIdx]);
+
+      tft.fillRoundRect(200, 34, 112, 32, 5, TFT_NAVY);
+      tft.setTextColor(TFT_WHITE, TFT_NAVY);
+      tft.setCursor(218, 46);
+      if (monBaudIdx == 3) tft.print("SBUS: 16 CH");
+      else                 tft.print(monHexView ? "VIEW: HEX" : "VIEW: ASCII");
+
+      if (monBaudIdx == 3) {
+        // 16 leere Kanal-Rahmen (2 Spalten x 8 Zeilen) einmalig zeichnen
+        tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        for (int ch = 0; ch < 16; ch++) {
+          int col = ch / 8;
+          int row = ch % 8;
+          int x = 8 + col * 156;
+          int y = 86 + row * 14;
+          tft.setCursor(x, y + 2);
+          tft.printf("%2d", ch + 1);
+          tft.drawRect(x + 18, y + 1, 92, 10, TFT_DARKGREY);
+        }
+      } else {
+        tft.drawRect(8, 92, 304, 108, TFT_LIGHTGREY);
+      }
+
+      uint16_t pCol = monPaused ? TFT_ORANGE : TFT_DARKGREEN;
+      tft.fillRoundRect(8, 206, 194, 28, 5, pCol);
+      tft.setTextColor(TFT_WHITE, pCol);
+      tft.setCursor(45, 216);
+      tft.print(monPaused ? ">> WEITER (START)" : "|| ANZEIGE STOPP");
+
+      tft.fillRoundRect(210, 206, 102, 28, 5, TFT_MAROON);
+      tft.setTextColor(TFT_WHITE, TFT_MAROON);
+      tft.setCursor(232, 216);
+      tft.print("CLEAR LOG");
+    }
+    
+    else if (currentMode == MODE_SERVO) {
+      tft.drawRect(20, 95, 280, 24, TFT_WHITE);
+
+      tft.fillRoundRect(10, 140, 68, 42, 5, TFT_DARKGREY);
+      tft.setTextColor(TFT_WHITE, TFT_DARKGREY); tft.setTextSize(2);
+      tft.setCursor(22, 153); tft.print("-50");
+
+      tft.fillRoundRect(86, 140, 68, 42, 5, TFT_DARKGREY);
+      tft.setCursor(98, 153); tft.print("-10");
+
+      tft.fillRoundRect(166, 140, 68, 42, 5, TFT_DARKGREY);
+      tft.setCursor(178, 153); tft.print("+10");
+
+      tft.fillRoundRect(242, 140, 68, 42, 5, TFT_DARKGREY);
+      tft.setCursor(254, 153); tft.print("+50");
+
+      tft.fillRoundRect(10, 192, 144, 40, 5, TFT_DARKCYAN);
+      tft.setTextColor(TFT_WHITE, TFT_DARKCYAN); tft.setTextSize(1);
+      tft.setCursor(32, 208); tft.print("MITTE (1500 us)");
+
+      tft.fillRoundRect(166, 192, 144, 40, 5, servoSweep ? TFT_DARKGREEN : TFT_NAVY);
+      tft.setTextColor(TFT_WHITE, servoSweep ? TFT_DARKGREEN : TFT_NAVY);
+      tft.setCursor(192, 208); tft.print(servoSweep ? "AUTO SWEEP: AN" : "AUTO SWEEP: AUS");
+    }
+
+    jbUpdated = true;
+    exUpdated = true;
+    fullRedraw = false;
+  }
+
+  // --- ANSICHT 1: JETIBOX + KOMPAKT-TELEMETRIE ---
+  if (currentMode == MODE_JETIBOX) {
+    if (jbUpdated) {
+      if (strcmp(jbLine1.data(), lastLine1.data()) != 0 ||
+          strcmp(jbLine2.data(), lastLine2.data()) != 0) {
+        tft.setTextColor(TFT_GREEN, TFT_BLACK);
+        tft.setTextSize(3);
+        tft.setCursor(18, 46);
+        tft.printf("%-16s", jbLine1.data());
+        tft.setCursor(18, 78);
+        tft.printf("%-16s", jbLine2.data());
+
+        strcpy(lastLine1.data(), jbLine1.data());
+        strcpy(lastLine2.data(), jbLine2.data());
+      }
+      jbUpdated = false;
+    }
+
+    if (exUpdated) {
+      tft.setTextSize(1);
+      int col = 0, row = 0;
+      for (int i = 1; i < MAX_EX_ITEMS; i++) {
+        if (exItems[i].active) {
+          char lineBuf[24];
+          if (exItems[i].isTextValue) {
+            snprintf(lineBuf, sizeof(lineBuf), "%s: %s", exItems[i].label.data(), exItems[i].textVal.data());
+          } else {
+            snprintf(lineBuf, sizeof(lineBuf), "%s: %.*f %s", exItems[i].label.data(), exItems[i].decimals, exItems[i].value, exItems[i].unit.data());
+          }
+
+          if (strcmp(lineBuf, lastExStr[i].data()) != 0) {
+            int x = 12 + col * 150;
+            int y = 122 + row * 18;
+            tft.setTextColor(TFT_CYAN, TFT_BLACK);
+            tft.setCursor(x, y);
+            tft.printf("%-23s", lineBuf);
+            strncpy(lastExStr[i].data(), lineBuf, 23);
+          }
+
+          col++;
+          if (col >= 2) { col = 0; row++; }
+          if (row >= 3) break;
+        }
+      }
+      exUpdated = false;
+    }
+  }
+
+  // --- ANSICHT 2: VOLLBILD EX-TELEMETRIE DASHBOARD ---
+  else if (currentMode == MODE_TELEMETRY && exUpdated) {
+    int slot = 0;
+    for (int i = 1; i < MAX_EX_ITEMS; i++) {
+      if (exItems[i].active) {
+        int col = slot % 2;
+        int row = slot / 2;
+        int x = 8 + col * 154;
+        int y = 36 + row * 48;
+
+        if (!tilesDrawn) {
+          tft.fillRoundRect(x, y, 148, 42, 4, 0x18E3);
+          tft.setTextColor(TFT_YELLOW, 0x18E3);
+          tft.setTextSize(1);
+          tft.setCursor(x + 6, y + 5);
+          tft.print(exItems[i].label.data());
+        }
+
+        char valBuf[24];
+        if (exItems[i].isTextValue) {
+          snprintf(valBuf, sizeof(valBuf), "%s", exItems[i].textVal.data());
+        } else {
+          snprintf(valBuf, sizeof(valBuf), "%.*f %s", exItems[i].decimals, exItems[i].value, exItems[i].unit.data());
+        }
+
+        if (!tilesDrawn || strcmp(valBuf, lastExStr[i].data()) != 0) {
+          tft.setTextColor(TFT_WHITE, 0x18E3);
+          tft.setTextSize(2);
+          tft.setCursor(x + 6, y + 20);
+          tft.printf("%-11s", valBuf);
+          strncpy(lastExStr[i].data(), valBuf, 23);
+        }
+
+        slot++;
+        if (slot >= 8) break;
+      }
+    }
+    if (slot > 0) tilesDrawn = true;
+    exUpdated = false;
+  }
+
+  // --- ANSICHT 3: MIN / MAX SPITZENWERTE ---
+  else if (currentMode == MODE_MINMAX && exUpdated) {
+    tft.setTextSize(1);
+    int row = 0;
+    for (int i = 1; i < MAX_EX_ITEMS; i++) {
+      if (exItems[i].active && !exItems[i].isTextValue) {
+        int y = 38 + row * 20;
+        char rowBuf[64];
+        snprintf(rowBuf, sizeof(rowBuf), "%-9s Akt:%.*f  Min:%.*f  Max:%.*f",
+                 exItems[i].label.data(),
+                 exItems[i].decimals, exItems[i].value,
+                 exItems[i].decimals, exItems[i].minVal,
+                 exItems[i].decimals, exItems[i].maxVal);
+
+        tft.setTextColor(TFT_WHITE, TFT_BLACK);
+        tft.setCursor(6, y);
+        tft.printf("%-50s", rowBuf);
+
+        row++;
+        if (row >= 8) break;
+      }
+    }
+    exUpdated = false;
+  }
+
+  // --- ANSICHT 4: SERIAL MONITOR PASSTHROUGH & SBUS 16-KANAL BALKEN ---
+  else if (currentMode == MODE_MONITOR) {
+    static uint32_t lastMonCount = 0xFFFFFFFF;
+    static uint16_t lastSbusDrawn[16] = {0};
+
+    if (monBaudIdx == 3) {
+      // Statuszeile (Frames + Failsafe-Badge)
+      tft.setTextSize(1);
+      tft.setCursor(10, 72);
+      tft.setTextColor(TFT_GREEN, TFT_BLACK);
+      tft.printf("SBUS Frames: %-8lu ", sbusFrameCount);
+
+      if (sbusFailsafe) {
+        tft.setTextColor(TFT_WHITE, TFT_RED);
+        tft.print(" FAILSAFE! ");
+      } else if (sbusFrameLost) {
+        tft.setTextColor(TFT_BLACK, TFT_ORANGE);
+        tft.print(" FRM LOST  ");
+      } else {
+        tft.setTextColor(TFT_CYAN, TFT_BLACK);
+        tft.print(" SIGNAL OK ");
+      }
+
+      // 16 Kanäle flackerfrei zeichnen (nur geänderte Balken aktualisieren)
+      for (int ch = 0; ch < 16; ch++) {
+        uint16_t raw = constrain(sbusChannels[ch], 172, 1811);
+        if (lastSbusDrawn[ch] != raw || lastMonCount == 0xFFFFFFFF) {
+          int col = ch / 8;
+          int row = ch % 8;
+          int x = 8 + col * 156;
+          int y = 86 + row * 14;
+
+          int barW = map(raw, 172, 1811, 0, 90);
+          uint16_t barCol = (ch < 4) ? TFT_CYAN : TFT_GREEN;
+          if (barW > 0)  tft.fillRect(x + 19, y + 2, barW, 8, barCol);
+          if (barW < 90) tft.fillRect(x + 19 + barW, y + 2, 90 - barW, 8, TFT_BLACK);
+
+          int us = map(raw, 172, 1811, 988, 2012);
+          tft.setTextColor(TFT_WHITE, TFT_BLACK);
+          tft.setCursor(x + 114, y + 2);
+          tft.printf("%4d", us);
+
+          lastSbusDrawn[ch] = raw;
+        }
+      }
+      lastMonCount = monByteCount;
+      return;
+    }
+
+    if (lastMonCount == monByteCount) return;
+    lastMonCount = monByteCount;
+
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setTextSize(1);
+    tft.setCursor(10, 74);
+    tft.printf("Pin 22 -> USB (115200) | Bytes: %-10lu", monByteCount);
+
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.setTextSize(2);
+    for (int row = 0; row < 5; row++) {
+      char lineBuf[26] = {0};
+      int offset = row * 24;
+      if (offset < monPreviewLen) {
+        strncpy(lineBuf, monPreview + offset, 24);
+      }
+      tft.setCursor(14, 98 + row * 19);
+      tft.printf("%-24s", lineBuf);
+    }
+    tft.setTextSize(1);
+  }
+
+  // --- ANSICHT 5: SERVOTESTER (FLACKERFREI) ---
+  else if (currentMode == MODE_SERVO) {
+    static int lastDrawnPulse = -1;
+    if (lastDrawnPulse != servoPulseUs) {
+      tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+      tft.setTextSize(3);
+      tft.setCursor(85, 48);
+      tft.printf("%4d us", servoPulseUs);
+
+      int barW = map(servoPulseUs, 800, 2200, 0, 276);
+      if (barW > 0) tft.fillRect(22, 97, barW, 20, TFT_CYAN);
+      if (barW < 276) tft.fillRect(22 + barW, 97, 276 - barW, 20, TFT_BLACK);
+
+      lastDrawnPulse = servoPulseUs;
+    }
+  }
+
+}
+
+
+// =========================================================================
+// TOUCH-EINGABEN AUSWERTEN
+// =========================================================================
+void handleTouch() {
+  static uint32_t lastTouch = 0;
+  if (!ts.touched() || millis() - lastTouch < 220) return;
+
+  TS_Point p = ts.getPoint();
+  if (p.z < 350) return; // Ignoriert Touch-Rauschen / Geister-Klicks!
+  lastTouch = millis();
+  int x = map(p.x, 200, 3800, 0, 320);
+  int y = map(p.y, 240, 3800, 0, 240);
+
+// 1. Oben rechts: Modus wechseln (jetzt 4 Modi!)
+  if (x > 210 && y < 32) {
+    ToolMode prevMode = currentMode;
+    currentMode = (ToolMode)((currentMode + 1) % 5);
+    if ((prevMode == MODE_MONITOR) != (currentMode == MODE_MONITOR)) {
+      applySerial2Mode();
+    }
+    fullRedraw = true;
+    return;
+  }
+// 2. JetiBox Tasten (im JetiBox-Modus)
+if (currentMode == MODE_JETIBOX && y > 180) {
+if (x < 80)       pendingKey = JETI_KEY_LEFT;
+else if (x < 160) pendingKey = JETI_KEY_DOWN;
+else if (x < 240) pendingKey = JETI_KEY_UP;
+else              pendingKey = JETI_KEY_RIGHT;
+keyHoldUntil = millis() + 150;
+}
+// 3. Min/Max Reset-Button
+if (currentMode == MODE_MINMAX && x > 215 && y > 200) {
+resetMinMax();
+}
+  // 4. Serial Monitor Buttons
+  if (currentMode == MODE_MONITOR) {
+    if (y >= 34 && y <= 68) {
+      if (x < 196) {
+        monBaudIdx = (monBaudIdx + 1) % 4;
+        applySerial2Mode();
+      } else {
+        monHexView = !monHexView;
+      }
+      fullRedraw = true;
+    } else if (y > 200) {
+      if (x <= 205) {
+        monPaused = !monPaused; // Umschalten zwischen Stopp & Start
+      } else {
+        monByteCount = 0;
+        monPreviewLen = 0;
+        memset(monPreview, 0, sizeof(monPreview));
+      }
+      fullRedraw = true;
+    }
+  }
+  // 1. Oben rechts: Modus wechseln (jetzt 5 Modi!)
+  if (x > 210 && y < 32) {
+    ToolMode prevMode = currentMode;
+    if (prevMode == MODE_SERVO) servoSweep = false; // Auto-Sweep beim Verlassen stoppen
+    currentMode = (ToolMode)((currentMode + 1) % 5);
+    if (currentMode == MODE_MONITOR) monPaused = false;
+    if ((prevMode == MODE_MONITOR) != (currentMode == MODE_MONITOR)) {
+      applySerial2Mode();
+    }
+    fullRedraw = true;
+    return;
+  }
+  // 5. Servotester Tasten
+  if (currentMode == MODE_SERVO) {
+    if (y >= 140 && y <= 185) {
+      servoSweep = false;
+      if (x < 80)       setServoMicroseconds(servoPulseUs - 50);
+      else if (x < 160) setServoMicroseconds(servoPulseUs - 10);
+      else if (x < 240) setServoMicroseconds(servoPulseUs + 10);
+      else              setServoMicroseconds(servoPulseUs + 50);
+      fullRedraw = true;
+    } else if (y > 190) {
+      if (x < 160) {
+        servoSweep = false;
+        setServoMicroseconds(1500);
+      } else {
+        servoSweep = !servoSweep;
+      }
+      fullRedraw = true;
+    }
+  }
+
+}
+// =========================================================================
+// SETUP & LOOP
+// =========================================================================
+void setup() {
+Serial.begin(115200);
+tft.init();
+tft.setRotation(1);
+tft.fillScreen(TFT_BLACK);
+touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+ts.begin(touchSPI);
+ts.setRotation(1);
+
+  setupServoPwm();
+  setServoMicroseconds(1500);
+
+Serial2.begin(JETI_BAUD, SERIAL_8O2, JETI_PIN, -1);
+CLEAR_PERI_REG_MASK(UART_CONF0_REG(2), UART_ERR_WR_MASK);
+gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+drawUI();
+}
+void loop() {
+  if (currentMode == MODE_MONITOR) {
+    processMonitorSerial();
+  } else {
+    processJetiSerial();
+  }
+  handleTouch();
+  if (currentMode == MODE_SERVO && servoSweep && millis() - lastSweepTick > 25) {
+    lastSweepTick = millis();
+    int nextPulse = servoPulseUs + servoSweepDir;
+    if (nextPulse >= 2100 || nextPulse <= 900) servoSweepDir = -servoSweepDir;
+    setServoMicroseconds(nextPulse);
+  }
+
+  static uint32_t lastDraw = 0;
+  if (millis() - lastDraw > 200) {
+    drawUI();
+    lastDraw = millis();
+  }
+}

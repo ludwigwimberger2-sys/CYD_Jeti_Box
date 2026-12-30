@@ -1,0 +1,505 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <driver/uart.h>
+#include <driver/gpio.h>
+#include <array>
+#include <cstring>
+
+// --- PIN-DEFINITIONEN CYD DUAL-USB ---
+#define JETI_PIN 22          // Bidirektionale 1-Wire Jeti-Leitung (CN1 Pin 2)
+#define JETI_BAUD 9750       // Jeti Duplex Baudrate (~102.5 us pro Bit)
+
+// Touch Pins (separater SPI Bus beim Dual-USB CYD)
+#define XPT2046_IRQ 36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK 25
+#define XPT2046_CS 33
+
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+TFT_eSPI tft = TFT_eSPI();
+
+// --- JETI TASTENCODES ---
+#define JETI_KEY_NONE  0xF0
+#define JETI_KEY_UP    0xD0
+#define JETI_KEY_DOWN  0xB0
+#define JETI_KEY_LEFT  0x70
+#define JETI_KEY_RIGHT 0xE0
+
+volatile uint8_t pendingKey = JETI_KEY_NONE;
+volatile uint32_t keyHoldUntil = 0;
+
+// --- MULTITOOL MODI ---
+enum ToolMode {
+  MODE_JETIBOX = 0,   // JetiBox + Mini-Telemetrie
+  MODE_TELEMETRY = 1, // Großes EX-Dashboard
+  MODE_MINMAX = 2     // Min/Max Spitzenwert-Monitor
+};
+ToolMode currentMode = MODE_JETIBOX;
+
+// --- DATENSTRUKTUREN FÜR DASHBOARD ---
+struct ExSensorItem {
+  bool active = false;
+  std::array<char, 16> label{};
+  std::array<char, 8> unit{};
+  float value = 0.0f;
+  float minVal = 999999.0f;
+  float maxVal = -999999.0f;
+  uint8_t decimals = 0;
+  uint32_t lastUpdate = 0;
+};
+
+#define MAX_EX_ITEMS 16
+std::array<ExSensorItem, MAX_EX_ITEMS> exItems{};
+std::array<char, 17> sensorName = {"JETI EX"};
+
+std::array<char, 17> jbLine1 = {"Warte auf Jeti.."};
+std::array<char, 17> jbLine2 = {"                "};
+bool jbUpdated = true;
+bool exUpdated = false;
+bool fullRedraw = true;
+
+portMUX_TYPE jetiMux = portMUX_INITIALIZER_UNLOCKED;
+
+// =========================================================================
+// JETIBOX TASTEN-QUITTUNG SENDEN (ECHTES OPEN-DRAIN)
+// =========================================================================
+void replyJetiKey(uint8_t keyByte) {
+  pinMatrixInDetach(U2RXD_IN_IDX, false, false);
+
+  gpio_set_direction((gpio_num_t)JETI_PIN, GPIO_MODE_INPUT);
+  gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+  GPIO.out_w1tc = (1 << JETI_PIN);
+
+  // Exakt 2 ms warten für REX-Empfänger Umschaltzeit
+  delayMicroseconds(2000);
+
+  uint8_t ones = __builtin_popcount(keyByte);
+  bool oddParityBit = (ones % 2 == 0);
+
+  portENTER_CRITICAL(&jetiMux);
+  int64_t t = esp_timer_get_time();
+
+  // Startbit (0 -> GND)
+  GPIO.enable_w1ts = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 104);
+
+  // 8 Datenbits (LSB first)
+  for (int i = 0; i < 8; i++) {
+    t += 104;
+    if ((keyByte >> i) & 1) GPIO.enable_w1tc = (1 << JETI_PIN);
+    else                    GPIO.enable_w1ts = (1 << JETI_PIN);
+    while (esp_timer_get_time() - t < 104);
+  }
+
+  // 9. Datenbit = IMMER 0 (Steuerbyte-Kennung -> GND)
+  t += 104;
+  GPIO.enable_w1ts = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 104);
+
+  // 10. Bit = Odd-Parity-Bit
+  t += 104;
+  if (oddParityBit) GPIO.enable_w1tc = (1 << JETI_PIN);
+  else              GPIO.enable_w1ts = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 104);
+
+  // 2 Stopbits (1 -> High-Z / Pullup)
+  t += 104;
+  GPIO.enable_w1tc = (1 << JETI_PIN);
+  while (esp_timer_get_time() - t < 208);
+
+  portEXIT_CRITICAL(&jetiMux);
+
+  pinMatrixInAttach(JETI_PIN, U2RXD_IN_IDX, false);
+  while (Serial2.available()) Serial2.read();
+}
+
+// =========================================================================
+// JETI EX PROTOKOLL PARSER
+// =========================================================================
+void parseExPacket(const uint8_t *buf, uint8_t len) {
+  if (len < 8) return;
+  uint8_t packetType = (*(buf + 1) >> 6) & 0x03;
+
+  if (packetType == 0) {
+    uint8_t id = *(buf + 6);
+    uint8_t lenName = (*(buf + 7) >> 3) & 0x1F;
+    uint8_t lenUnit = *(buf + 7) & 0x07;
+
+    if (8 + lenName + lenUnit <= len) {
+      if (id == 0) {
+        uint8_t copyLen = min((int)lenName, 15);
+        memcpy(sensorName.data(), buf + 8, copyLen);
+        sensorName.at(copyLen) = '\0';
+      } else if (id < MAX_EX_ITEMS) {
+        exItems.at(id).active = true;
+        uint8_t lLen = min((int)lenName, 11);
+        memcpy(exItems.at(id).label.data(), buf + 8, lLen);
+        exItems.at(id).label.at(lLen) = '\0';
+
+        uint8_t uLen = min((int)lenUnit, 5);
+        memcpy(exItems.at(id).unit.data(), buf + 8 + lenName, uLen);
+        exItems.at(id).unit.at(uLen) = '\0';
+      }
+      exUpdated = true;
+    }
+  } 
+  else if (packetType == 1) {
+    uint8_t pos = 6;
+    while (pos < len - 1) {
+      uint8_t id = (*(buf + pos) >> 4) & 0x0F;
+      uint8_t dataType = *(buf + pos) & 0x0F;
+      pos++;
+
+      if (id == 0 && pos < len - 1) {
+        id = *(buf + pos++);
+      }
+
+      int32_t rawVal = 0;
+      uint8_t decPlaces = 0;
+      bool valid = false;
+
+      if (dataType == 0 && pos < len - 1) {
+        uint8_t b0 = *(buf + pos++);
+        decPlaces = (b0 >> 5) & 0x03;
+        rawVal = b0 & 0x1F;
+        if (b0 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      else if (dataType == 1 && pos + 1 < len - 1) {
+        uint8_t b0 = *(buf + pos++);
+        uint8_t b1 = *(buf + pos++);
+        decPlaces = (b1 >> 5) & 0x03;
+        rawVal = ((b1 & 0x1F) << 8) | b0;
+        if (b1 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      else if (dataType == 4 && pos + 2 < len - 1) {
+        uint8_t b0 = *(buf + pos++);
+        uint8_t b1 = *(buf + pos++);
+        uint8_t b2 = *(buf + pos++);
+        decPlaces = (b2 >> 5) & 0x03;
+        rawVal = ((int32_t)(b2 & 0x1F) << 16) | ((int32_t)b1 << 8) | b0;
+        if (b2 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } 
+      else if (dataType == 8 && pos + 3 < len - 1) {
+        uint8_t b0 = *(buf + pos++);
+        uint8_t b1 = *(buf + pos++);
+        uint8_t b2 = *(buf + pos++);
+        uint8_t b3 = *(buf + pos++);
+        decPlaces = (b3 >> 5) & 0x03;
+        rawVal = ((int32_t)(b3 & 0x1F) << 24) | ((int32_t)b2 << 16) | ((int32_t)b1 << 8) | b0;
+        if (b3 & 0x80) rawVal = -rawVal;
+        valid = true;
+      } else {
+        break;
+      }
+
+      if (valid && id < MAX_EX_ITEMS) {
+        float divider = 1.0f;
+        for (uint8_t d = 0; d < decPlaces; d++) divider *= 10.0f;
+
+        float val = (float)rawVal / divider;
+        exItems.at(id).active = true;
+        exItems.at(id).decimals = decPlaces;
+        exItems.at(id).value = val;
+        if (val < exItems.at(id).minVal) exItems.at(id).minVal = val;
+        if (val > exItems.at(id).maxVal) exItems.at(id).maxVal = val;
+        exItems.at(id).lastUpdate = millis();
+
+        if (exItems.at(id).label.at(0) == '\0') {
+          snprintf(exItems.at(id).label.data(), exItems.at(id).label.size(), "Wert %d", id);
+        }
+        exUpdated = true;
+      }
+    }
+  }
+}
+
+// =========================================================================
+// JETI STREAM AUS HARDWARE-UART LESEN (VERVOLLSTÄNDIGT)
+// =========================================================================
+void processJetiSerial() {
+  static std::array<char, 34> textBuf{};
+  static uint8_t textPos = 0;
+  static bool readingText = false;
+
+  static std::array<uint8_t, 64> exBuf{};
+  static uint8_t exIdx = 0;
+  static uint8_t expectedExLen = 0;
+  static bool readingEx = false;
+
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+
+    // 1. JETIBOX TEXT START (0xFE)
+    if (b == 0xFE) {
+      readingText = true;
+      readingEx = false;
+      textPos = 0;
+      continue;
+    }
+
+    // 2. JETIBOX TEXT ENDE (0xFF) -> SOFORT TASTENCODE ANTWORTEN!
+    if (b == 0xFF && readingText) {
+      readingText = false;
+
+      uint8_t keyToSend = (millis() < keyHoldUntil) ? pendingKey : JETI_KEY_NONE;
+      replyJetiKey(keyToSend);
+
+      if (textPos >= 32) {
+        memcpy(jbLine1.data(), textBuf.data(), 16);
+        jbLine1.back() = '\0';
+        memcpy(jbLine2.data(), textBuf.data() + 16, 16);
+        jbLine2.back() = '\0';
+        jbUpdated = true;
+      }
+      continue;
+    }
+
+    // 3. JETIBOX TEXT ZEICHEN
+    if (readingText) {
+      if (textPos < 32) {
+        if (b == 0x7E) textBuf.at(textPos++) = '>';
+        else if (b == 0x7F) textBuf.at(textPos++) = '<';
+        else textBuf.at(textPos++) = (b >= 32 && b <= 126) ? (char)b : ' ';
+      }
+      continue;
+    }
+
+    // 4. JETI EX FRAME START (0x7E)
+    if (b == 0x7E && !readingEx) {
+      readingEx = true;
+      exIdx = 0;
+      expectedExLen = 0;
+      exBuf.at(exIdx++) = b;
+      continue;
+    }
+
+    // 5. JETI EX FRAME BYTES SAMMELN
+    if (readingEx) {
+      if (exIdx < exBuf.size()) {
+        exBuf.at(exIdx++) = b;
+        // Byte 1 enthält in den unteren 6 Bits die Paketlänge
+        if (exIdx == 2) {
+          expectedExLen = (b & 0x3F) + 2; // +2 für 0x7E und Längenbyte/CRC
+        }
+        if (expectedExLen > 0 && exIdx >= expectedExLen) {
+          parseExPacket(exBuf.data(), exIdx);
+          readingEx = false;
+          exIdx = 0;
+        }
+      } else {
+        readingEx = false;
+        exIdx = 0;
+      }
+    }
+  }
+}
+
+// =========================================================================
+// UI & DISPLAY ZEICHNEN (320x240 QUERFORMAT)
+// =========================================================================
+void resetMinMax() {
+  for (auto &item : exItems) {
+    if (item.active) {
+      item.minVal = item.value;
+      item.maxVal = item.value;
+    }
+  }
+  fullRedraw = true;
+}
+
+void drawHeader() {
+  tft.fillRect(0, 0, 320, 28, TFT_NAVY);
+  tft.setTextColor(TFT_WHITE, TFT_NAVY);
+  tft.setTextSize(2);
+  tft.setCursor(8, 6);
+  tft.print(sensorName.data());
+
+  // Modus-Umschalt-Button oben rechts
+  tft.fillRoundRect(215, 3, 100, 22, 4, TFT_DARKCYAN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKCYAN);
+  tft.setTextSize(1);
+  tft.setCursor(224, 10);
+  if (currentMode == MODE_JETIBOX)   tft.print("MODUS: BOX >");
+  if (currentMode == MODE_TELEMETRY) tft.print("MODUS: EX  >");
+if (currentMode == MODE_MINMAX)    tft.print("MODUS: MAX >");
+}
+void drawJetiBoxButtons() {
+const char* labels[4] = {"< LEFT", "DOWN v", "UP ^", "RIGHT >"};
+for (int i = 0; i < 4; i++) {
+int x = 6 + i * 78;
+tft.fillRoundRect(x, 185, 73, 48, 6, TFT_DARKGREY);
+tft.drawRoundRect(x, 185, 73, 48, 6, TFT_WHITE);
+tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+tft.setTextSize(1);
+tft.setCursor(x + 12, 205);
+tft.print(labels[i]);
+}
+}
+void drawUI() {
+if (fullRedraw) {
+tft.fillScreen(TFT_BLACK);
+drawHeader();
+if (currentMode == MODE_JETIBOX) {
+// LCD Rahmen für JetiBox
+tft.drawRoundRect(10, 36, 300, 76, 6, TFT_GREEN);
+drawJetiBoxButtons();
+} else if (currentMode == MODE_MINMAX) {
+tft.fillRoundRect(220, 205, 92, 28, 5, TFT_MAROON);
+tft.setTextColor(TFT_WHITE, TFT_MAROON);
+tft.setTextSize(1);
+tft.setCursor(235, 215);
+tft.print("RESET MIN/MAX");
+}
+jbUpdated = true;
+exUpdated = true;
+fullRedraw = false;
+}
+// --- ANSICHT 1: JETIBOX + KOMPAKT-TELEMETRIE ---
+if (currentMode == MODE_JETIBOX) {
+if (jbUpdated) {
+tft.fillRect(14, 40, 292, 68, TFT_BLACK);
+tft.setTextColor(TFT_GREEN, TFT_BLACK);
+tft.setTextSize(3);
+tft.setCursor(18, 46);
+tft.print(jbLine1.data());
+tft.setCursor(18, 78);
+tft.print(jbLine2.data());
+jbUpdated = false;
+}
+if (exUpdated) {
+tft.fillRect(10, 120, 300, 58, TFT_BLACK);
+tft.setTextSize(1);
+int col = 0, row = 0;
+for (int i = 1; i < MAX_EX_ITEMS; i++) {
+if (exItems[i].active) {
+int x = 12 + col * 150;
+int y = 122 + row * 18;
+tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+tft.setCursor(x, y);
+tft.printf("%s: ", exItems[i].label.data());
+tft.setTextColor(TFT_CYAN, TFT_BLACK);
+tft.printf("%.*f %s", exItems[i].decimals, exItems[i].value, exItems[i].unit.data());
+col++;
+if (col >= 2) { col = 0; row++; }
+if (row >= 3) break;
+}
+}
+exUpdated = false;
+}
+}
+// --- ANSICHT 2: VOLLBILD EX-TELEMETRIE DASHBOARD ---
+else if (currentMode == MODE_TELEMETRY && exUpdated) {
+int slot = 0;
+for (int i = 1; i < MAX_EX_ITEMS; i++) {
+if (exItems[i].active) {
+int col = slot % 2;
+int row = slot / 2;
+int x = 8 + col * 154;
+int y = 36 + row * 48;
+tft.fillRoundRect(x, y, 148, 42, 4, 0x18E3); // Dunkelgrau
+tft.setTextColor(TFT_YELLOW, 0x18E3);
+tft.setTextSize(1);
+tft.setCursor(x + 6, y + 5);
+tft.print(exItems[i].label.data());
+tft.setTextColor(TFT_WHITE, 0x18E3);
+tft.setTextSize(2);
+tft.setCursor(x + 6, y + 20);
+tft.printf("%.*f %s", exItems[i].decimals, exItems[i].value, exItems[i].unit.data());
+slot++;
+if (slot >= 8) break;
+}
+}
+exUpdated = false;
+}
+// --- ANSICHT 3: MIN / MAX SPITZENWERTE ---
+else if (currentMode == MODE_MINMAX && exUpdated) {
+tft.fillRect(0, 32, 320, 168, TFT_BLACK);
+tft.setTextSize(1);
+int row = 0;
+for (int i = 1; i < MAX_EX_ITEMS; i++) {
+if (exItems[i].active) {
+int y = 38 + row * 20;
+tft.setTextColor(TFT_WHITE, TFT_BLACK);
+tft.setCursor(8, y);
+tft.printf("%-10s", exItems[i].label.data());
+tft.setTextColor(TFT_CYAN, TFT_BLACK);
+tft.setCursor(85, y);
+tft.printf("Akt:%.*f", exItems[i].decimals, exItems[i].value);
+tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+tft.setCursor(165, y);
+tft.printf("Min:%.*f", exItems[i].decimals, exItems[i].minVal);
+tft.setTextColor(TFT_GREEN, TFT_BLACK);
+tft.setCursor(245, y);
+tft.printf("Max:%.*f", exItems[i].decimals, exItems[i].maxVal);
+row++;
+if (row >= 8) break;
+}
+}
+exUpdated = false;
+}
+}
+// =========================================================================
+// TOUCH-EINGABEN AUSWERTEN
+// =========================================================================
+void handleTouch() {
+static uint32_t lastTouch = 0;
+if (!ts.touched() || millis() - lastTouch < 180) return;
+lastTouch = millis();
+TS_Point p = ts.getPoint();
+// Kalibrierung für CYD Dual-USB Querformat (Rotation 1)
+int x = map(p.x, 200, 3800, 0, 320);
+int y = map(p.y, 240, 3800, 0, 240);
+// 1. Oben rechts: Modus wechseln
+if (x > 210 && y < 32) {
+currentMode = (ToolMode)((currentMode + 1) % 3);
+fullRedraw = true;
+return;
+}
+// 2. JetiBox Tasten (im JetiBox-Modus)
+if (currentMode == MODE_JETIBOX && y > 180) {
+if (x < 80)       pendingKey = JETI_KEY_LEFT;
+else if (x < 160) pendingKey = JETI_KEY_DOWN;
+else if (x < 240) pendingKey = JETI_KEY_UP;
+else              pendingKey = JETI_KEY_RIGHT;
+// Taste für 150ms aktiv halten, damit der nächste Jeti-Frame sie sicher mitnimmt
+keyHoldUntil = millis() + 150;
+}
+// 3. Min/Max Reset-Button
+if (currentMode == MODE_MINMAX && x > 215 && y > 200) {
+resetMinMax();
+}
+}
+// =========================================================================
+// SETUP & LOOP
+// =========================================================================
+void setup() {
+Serial.begin(115200);
+// Display starten
+tft.init();
+tft.setRotation(1);
+tft.fillScreen(TFT_BLACK);
+// Touch starten
+touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+ts.begin(touchSPI);
+ts.setRotation(1);
+// Jeti UART2 starten (9 Datenbits, Odd Parity, 2 Stopbits)
+Serial2.begin(JETI_BAUD, SERIAL_8O2, JETI_PIN, -1);
+gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+drawUI();
+}
+void loop() {
+processJetiSerial();
+handleTouch();
+static uint32_t lastDraw = 0;
+if (millis() - lastDraw > 80) {
+drawUI();
+lastDraw = millis();
+}
+}

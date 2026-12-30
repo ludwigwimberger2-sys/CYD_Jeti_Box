@@ -1,0 +1,277 @@
+Ja, ich habe jetzt alle Teile deines Codes vollständig vorliegen. Hier sind die 6 gezielten Änderungen in der exakten Reihenfolge von oben nach unten, damit du deinen funktionierenden 5-Modi-Sketch um Modus 6 (S.Port Sniffer mit 57600 8N1 auf Pin 22) erweiterst – ohne deine bestehenden 5 Modi zu verändern.
+
+1. Oben enum ToolMode auf 6 Modi erweitern & S.Port-Variablen einfügen
+
+Ersetze deinen bisherigen enum ToolMode-Block oben im Sketch durch:
+cpp
+// --- MULTITOOL MODI ---
+enum ToolMode {
+  MODE_JETIBOX = 0,
+  MODE_TELEMETRY = 1,
+  MODE_MINMAX = 2,
+  MODE_MONITOR = 3,
+  MODE_SERVO = 4,
+  MODE_SPORT = 5
+};
+ToolMode currentMode = MODE_JETIBOX;
+
+// --- VARIABLEN FRSKY S.PORT SNIFFER (57600 8N1 AUF PIN 22) ---
+struct SPortSensorItem {
+  bool active = false;
+  uint16_t dataId = 0;
+  char name[14];
+  char unit[6];
+  float value = 0.0f;
+  uint8_t decimals = 1;
+};
+
+#define MAX_SPORT_ITEMS 8
+std::array<SPortSensorItem, MAX_SPORT_ITEMS> sportItems{};
+uint32_t sportFrameCount = 0;
+
+Verwende Code mit Vorsicht.
+
+2. applySerial2Mode() ergänzen (für 57600 8N1 im S.Port-Modus)
+
+Ersetze deine bestehende Funktion applySerial2Mode() durch diese Version:
+cpp
+
+void applySerial2Mode() {
+  Serial2.end();
+  delay(10);
+  if (currentMode == MODE_MONITOR) {
+    uint32_t cfg = (monBaudIdx == 3) ? SERIAL_8E2 : SERIAL_8N1;
+    bool invert = (monBaudIdx == 3); // SBUS (100k 8E2) ist standardmäßig invertiert
+    Serial2.begin(monBauds[monBaudIdx], cfg, JETI_PIN, -1, invert);
+    gpio_set_pull_mode((gpio_num_t)JETI_PIN, invert ? GPIO_PULLDOWN_ONLY : GPIO_PULLUP_ONLY);
+  } else if (currentMode == MODE_SPORT) {
+    Serial2.setRxBufferSize(1024);
+    Serial2.begin(57600, SERIAL_8N1, JETI_PIN, -1, false);
+    gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+    sportFrameCount = 0;
+    for (auto &item : sportItems) item.active = false;
+  } else {
+    Serial2.begin(JETI_BAUD, SERIAL_8O2, JETI_PIN, -1);
+    CLEAR_PERI_REG_MASK(UART_CONF0_REG(2), UART_ERR_WR_MASK);
+    gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
+  }
+}
+Verwende Code mit Vorsicht.
+
+3. Die 3 S.Port-Sniffer-Funktionen direkt unter setServoMicroseconds(...) einfügen
+
+Füge diesen Block direkt nach dem Ende von setServoMicroseconds(int us) (vor drawHeader()) ein:
+cpp
+void updateSPortValue(uint16_t dataId, const char* name, const char* unit, float val, uint8_t dec) {
+  int freeSlot = -1;
+  for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+    if (sportItems[i].active && sportItems[i].dataId == dataId) {
+      sportItems[i].value = val;
+      return;
+    }
+    if (!sportItems[i].active && freeSlot == -1) freeSlot = i;
+  }
+  if (freeSlot != -1) {
+    sportItems[freeSlot].active = true;
+    sportItems[freeSlot].dataId = dataId;
+    strncpy(sportItems[freeSlot].name, name, 13);
+    sportItems[freeSlot].name[13] = '\0';
+    strncpy(sportItems[freeSlot].unit, unit, 5);
+    sportItems[freeSlot].unit[5] = '\0';
+    sportItems[freeSlot].value = val;
+    sportItems[freeSlot].decimals = dec;
+  }
+}
+
+void decodeStreamFrame(uint16_t dataId, int32_t raw) {
+  sportFrameCount++;
+  if (dataId == 0xD7F7 || (dataId >= 0x0110 && dataId <= 0x011F)) {
+    updateSPortValue(dataId, "Vario", "m/s", raw / 100.0f, 2);
+  } else if (dataId == 0xEDF7 || (dataId >= 0x0100 && dataId <= 0x010F)) {
+    updateSPortValue(dataId, "Hoehe", "m", raw / 10.0f, 1);
+  } else if (dataId == 0xF7F7 || (dataId >= 0x0210 && dataId <= 0x021F)) {
+    updateSPortValue(dataId, "Spannung", "V", raw / 100.0f, 2);
+  } else if (dataId == 0xB7F7 || (dataId >= 0x0400 && dataId <= 0x040F)) {
+    updateSPortValue(dataId, "Temp 1", "C", (float)raw, 0);
+  } else if (dataId == 0x7BF7) {
+    updateSPortValue(dataId, "Sensor 7B", "", (float)raw, 0);
+  } else if (dataId == 0xFDF7) {
+    updateSPortValue(dataId, "GPS / Pos", "", (float)(raw & 0xFFFF), 0);
+  } else {
+    char hexName[14];
+    snprintf(hexName, sizeof(hexName), "ID %04X", dataId);
+    updateSPortValue(dataId, hexName, "", (float)raw, 0);
+  }
+}
+
+void processSPortSerial() {
+  static uint8_t pkt[9];
+  static uint8_t idx = 0;
+  static uint32_t lastByteMs = 0;
+
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+    if (millis() - lastByteMs > 3) idx = 0;
+    lastByteMs = millis();
+
+    if (idx == 0) {
+      if (b == 0xA0) pkt[idx++] = b;
+      continue;
+    }
+    pkt[idx++] = b;
+    if (idx == 9) {
+      uint16_t dataId = (uint16_t)pkt[2] | ((uint16_t)pkt[3] << 8);
+      int32_t rawVal  = (int32_t)pkt[4] |
+                        ((int32_t)pkt[5] << 8) |
+                        ((int32_t)pkt[6] << 16) |
+                        ((int32_t)pkt[7] << 24);
+      decodeStreamFrame(dataId, rawVal);
+      idx = 0;
+    }
+  }
+}
+Verwende Code mit Vorsicht.
+
+4. In drawHeader() und drawUI() die 6. Ansicht hinzufügen
+
+
+4a. In drawHeader() unter if (currentMode == MODE_SERVO):
+
+cpp
+  if (currentMode == MODE_SPORT)     tft.print("MODUS: SPT >");
+Verwende Code mit Vorsicht.
+
+4b. In drawUI() im if (fullRedraw)-Block direkt nach dem else if (currentMode == MODE_SERVO)-Block:
+
+cpp
+    } else if (currentMode == MODE_SPORT) {
+      tft.fillRoundRect(212, 206, 100, 28, 5, TFT_MAROON);
+      tft.setTextColor(TFT_WHITE, TFT_MAROON);
+      tft.setTextSize(1);
+      tft.setCursor(244, 216);
+      tft.print("RESET");
+    }
+Verwende Code mit Vorsicht.
+
+4c. In drawUI() ganz unten direkt nach else if (currentMode == MODE_SERVO) { ... }:
+
+cpp
+  // --- ANSICHT 6: S.PORT SNIFFER (57600 8N1 AUF PIN 22) ---
+  else if (currentMode == MODE_SPORT) {
+    static bool sportTileDrawn[MAX_SPORT_ITEMS] = {false};
+    static std::array<char, 24> lastSportStr[MAX_SPORT_ITEMS]{};
+
+    int activeCount = 0;
+    for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+      if (sportItems[i].active) activeCount++;
+      else sportTileDrawn[i] = false;
+    }
+
+    if (activeCount == 0) {
+      for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+        sportTileDrawn[i] = false;
+        lastSportStr[i].fill('\0');
+      }
+      tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+      tft.setTextSize(1);
+      tft.setCursor(14, 52);
+      tft.print("S.Port Bus an Pin 22 (57600 8N1 Sniffer)");
+      tft.setCursor(14, 72);
+      tft.setTextColor(TFT_CYAN, TFT_BLACK);
+      tft.printf("Empfangene Frames: %-10lu", sportFrameCount);
+      return;
+    }
+
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.setTextSize(1);
+    tft.setCursor(10, 216);
+    tft.printf("Frames: %-10lu", sportFrameCount);
+
+    int slot = 0;
+    for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+      if (sportItems[i].active) {
+        int col = slot % 2;
+        int row = slot / 2;
+        int x = 8 + col * 154;
+        int y = 35 + row * 41;
+
+        if (!sportTileDrawn[i]) {
+          if (slot == 0) {
+            tft.fillRect(8, 34, 304, 168, TFT_BLACK);
+            for (int k = 0; k < MAX_SPORT_ITEMS; k++) sportTileDrawn[k] = false;
+          }
+          tft.fillRoundRect(x, y, 148, 37, 4, 0x2104);
+          tft.drawRoundRect(x, y, 148, 37, 4, TFT_DARKGREY);
+          tft.setTextColor(TFT_ORANGE, 0x2104);
+          tft.setTextSize(1);
+          tft.setCursor(x + 6, y + 4);
+          tft.printf("%s", sportItems[i].name);
+          sportTileDrawn[i] = true;
+          lastSportStr[i].fill('\0');
+        }
+
+        char valBuf[24];
+        snprintf(valBuf, sizeof(valBuf), "%.*f %s", sportItems[i].decimals, sportItems[i].value, sportItems[i].unit);
+
+        if (strcmp(valBuf, lastSportStr[i].data()) != 0) {
+          tft.setTextColor(TFT_WHITE, 0x2104);
+          tft.setTextSize(2);
+          tft.setCursor(x + 6, y + 17);
+          tft.printf("%-11s", valBuf);
+          strncpy(lastSportStr[i].data(), valBuf, 23);
+        }
+        slot++;
+        if (slot >= 8) break;
+      }
+    }
+  }
+Verwende Code mit Vorsicht.
+
+5. In handleTouch() Moduswechsel auf % 6 stellen & S.Port Reset-Button ergänzen
+
+
+5a. Oben in handleTouch() bei if (x > 210 && y < 32):
+
+cpp
+  // 1. Oben rechts: Modus wechseln (jetzt 6 Modi!)
+  if (x > 210 && y < 32) {
+    ToolMode prevMode = currentMode;
+    if (prevMode == MODE_SERVO) servoSweep = false;
+    currentMode = (ToolMode)((currentMode + 1) % 6);
+    if (currentMode == MODE_MONITOR) monPaused = false;
+
+    bool prevSpecial = (prevMode == MODE_MONITOR || prevMode == MODE_SPORT);
+    bool currSpecial = (currentMode == MODE_MONITOR || currentMode == MODE_SPORT);
+    if (prevSpecial || currSpecial) {
+      applySerial2Mode();
+    }
+    fullRedraw = true;
+    return;
+  }
+Verwende Code mit Vorsicht.
+
+5b. Unten in handleTouch() direkt nach dem if (currentMode == MODE_SERVO) { ... }-Block:
+
+cpp
+  // 6. S.Port Reset-Button
+  if (currentMode == MODE_SPORT && y > 200 && x > 205) {
+    for (auto &item : sportItems) item.active = false;
+    sportFrameCount = 0;
+    fullRedraw = true;
+  }
+Verwende Code mit Vorsicht.
+
+6. In loop() den Aufruf von processSPortSerial() ergänzen
+
+Ersetze den oberen Teil von void loop() durch:
+cpp
+void loop() {
+  if (currentMode == MODE_SPORT) {
+    processSPortSerial();
+  } else if (currentMode == MODE_MONITOR) {
+    processMonitorSerial();
+  } else {
+    processJetiSerial();
+  }
+  handleTouch();
+Verwende Code mit Vorsicht.

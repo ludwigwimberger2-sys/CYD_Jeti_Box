@@ -1,0 +1,324 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <driver/gpio.h>
+#include <array>
+#include <cstring>
+
+// --- PIN-DEFINITIONEN CYD DUAL-USB ---
+#define SPORT_RX_PIN 22      // CN1 Pin 2: S.Port / F.Port Signalleitung
+#define SPORT_BAUD 57600   // Exakt die Baudrate aus deinem funktionierenden Dump!
+
+// Touch Pins
+#define XPT2046_IRQ 36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK 25
+#define XPT2046_CS 33
+
+SPIClass touchSPI = SPIClass(VSPI);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+TFT_eSPI tft = TFT_eSPI();
+
+struct SPortSensorItem {
+  bool active = false;
+  uint16_t dataId = 0;
+  char name[14];
+  char unit[6];
+  float value = 0.0f;
+  float minVal = 999999.0f;
+  float maxVal = -999999.0f;
+  uint8_t decimals = 1;
+};
+
+#define MAX_SPORT_ITEMS 8
+std::array<SPortSensorItem, MAX_SPORT_ITEMS> sportItems{};
+
+enum ViewMode {
+  VIEW_TILES = 0,
+  VIEW_MINMAX = 1
+};
+ViewMode currentView = VIEW_TILES;
+
+bool fullRedraw = true;
+uint32_t sportFrameCount = 0;
+
+// =========================================================================
+// SENSORWERT SPEICHERN
+// =========================================================================
+void updateSPortValue(uint16_t dataId, const char* name, const char* unit, float val, uint8_t dec) {
+  int freeSlot = -1;
+  for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+    if (sportItems[i].active && sportItems[i].dataId == dataId) {
+      sportItems[i].value = val;
+      if (val < sportItems[i].minVal) sportItems[i].minVal = val;
+      if (val > sportItems[i].maxVal) sportItems[i].maxVal = val;
+      return;
+    }
+    if (!sportItems[i].active && freeSlot == -1) freeSlot = i;
+  }
+
+  if (freeSlot != -1) {
+    sportItems[freeSlot].active = true;
+    sportItems[freeSlot].dataId = dataId;
+    strncpy(sportItems[freeSlot].name, name, 13);
+    sportItems[freeSlot].name[13] = '\0';
+    strncpy(sportItems[freeSlot].unit, unit, 5);
+    sportItems[freeSlot].unit[5] = '\0';
+    sportItems[freeSlot].value = val;
+    sportItems[freeSlot].minVal = val;
+    sportItems[freeSlot].maxVal = val;
+    sportItems[freeSlot].decimals = dec;
+  }
+}
+
+// =========================================================================
+// FRAME DECODER FÜR DEINEN STREAM (A0 <PhysID> <AppID_L> <AppID_H> <4B Val> <CRC>)
+// =========================================================================
+void decodeStreamFrame(uint16_t dataId, int32_t raw) {
+  sportFrameCount++;
+
+  // Bekannte IDs aus deinem Dump + Standard-IDs:
+  if (dataId == 0xD7F7 || (dataId >= 0x0110 && dataId <= 0x011F)) {
+    updateSPortValue(dataId, "Vario", "m/s", raw / 100.0f, 2);
+  } else if (dataId >= 0x0400 && dataId <= 0x040F) {
+    updateSPortValue(dataId, "Temp 1", "C", (float)raw, 0);
+  } else if (dataId >= 0x0410 && dataId <= 0x041F) {
+    updateSPortValue(dataId, "Temp 2", "C", (float)raw, 0);
+  } else if (dataId >= 0x0500 && dataId <= 0x050F) {
+    updateSPortValue(dataId, "Drehzahl", "rpm", (float)raw, 0);
+  } else if (dataId >= 0x0600 && dataId <= 0x060F) {
+    updateSPortValue(dataId, "Kapazitaet", "%", (float)raw, 0);
+  } else if (dataId >= 0x0900 && dataId <= 0x091F) {
+    updateSPortValue(dataId, "Analog V", "V", raw / 100.0f, 2);
+  } else if (dataId >= 0x0B00 && dataId <= 0x0B0F) {
+
+
+  } else {
+    char hexName[14];
+    snprintf(hexName, sizeof(hexName), "ID %04X", dataId);
+    updateSPortValue(dataId, hexName, "", (float)raw, 0);
+  }
+}
+
+// =========================================================================
+// HARDWARE-UART2 EMPFANG (57600 BAUD 8N1 UNINVERTIERT AUF PIN 22)
+// =========================================================================
+void processSnifferUart() {
+  static uint8_t pkt[9];
+  static uint8_t idx = 0;
+  static uint32_t lastByteMs = 0;
+
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+
+    // Pause > 3 ms -> Paket-Sync zurücksetzen
+    if (millis() - lastByteMs > 3) {
+      idx = 0;
+    }
+    lastByteMs = millis();
+
+    // Startbyte 0xA0 suchen
+    if (idx == 0) {
+      if (b == 0xA0) {
+        pkt[idx++] = b;
+      }
+      continue;
+    }
+
+    pkt[idx++] = b;
+
+    // Sobald 9 Bytes komplett sind: A0 <Phys> <ID_L> <ID_H> <V0> <V1> <V2> <V3> <CRC>
+    if (idx == 9) {
+      uint16_t dataId = (uint16_t)pkt[2] | ((uint16_t)pkt[3] << 8);
+      int32_t rawVal  = (int32_t)pkt[4] |
+                        ((int32_t)pkt[5] << 8) |
+                        ((int32_t)pkt[6] << 16) |
+                        ((int32_t)pkt[7] << 24);
+
+      decodeStreamFrame(dataId, rawVal);
+      idx = 0;
+    }
+  }
+}
+
+// =========================================================================
+// FLACKERFREIE BENUTZEROBERFLÄCHE (320x240)
+// =========================================================================
+void drawHeader() {
+  tft.fillRect(0, 0, 320, 28, TFT_NAVY);
+  tft.setTextColor(TFT_WHITE, TFT_NAVY);
+  tft.setTextSize(2);
+  tft.setCursor(8, 6);
+  tft.print("S.PORT SNIFFER");
+
+  tft.fillRoundRect(205, 3, 110, 22, 4, TFT_DARKCYAN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKCYAN);
+  tft.setTextSize(1);
+  tft.setCursor(216, 10);
+  tft.print(currentView == VIEW_TILES ? "ANSICHT: LIVE >" : "ANSICHT: MAX  >");
+}
+
+void drawUI() {
+  static bool tileDrawn[MAX_SPORT_ITEMS] = {false};
+  static std::array<char, 24> lastValStr[MAX_SPORT_ITEMS]{};
+
+  if (fullRedraw) {
+    tft.fillScreen(TFT_BLACK);
+    drawHeader();
+    for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+      tileDrawn[i] = false;
+      lastValStr[i].fill('\0');
+    }
+
+    tft.fillRoundRect(212, 206, 100, 28, 5, TFT_MAROON);
+    tft.setTextColor(TFT_WHITE, TFT_MAROON);
+    tft.setTextSize(1);
+    tft.setCursor(244, 216);
+    tft.print("RESET");
+
+    fullRedraw = false;
+  }
+
+  int activeCount = 0;
+  for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+    if (sportItems[i].active) activeCount++;
+  }
+
+  if (activeCount == 0) {
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.setTextSize(1);
+    tft.setCursor(14, 52);
+    tft.print("Bus-Signal an Pin 22 (CN1 Pin 2) anschliessen");
+    tft.setCursor(14, 72);
+    tft.print("Baudrate: 115200 8N1 (Passiv-Sniffer)");
+    tft.setCursor(14, 96);
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.printf("Empfangene Frames: %-10lu", sportFrameCount);
+    return;
+  }
+
+  // Statuszeile unten links
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setTextSize(1);
+  tft.setCursor(10, 216);
+  tft.printf("Frames: %-10lu", sportFrameCount);
+
+  if (currentView == VIEW_TILES) {
+    int slot = 0;
+    for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+      if (sportItems[i].active) {
+        int col = slot % 2;
+        int row = slot / 2;
+        int x = 8 + col * 154;
+        int y = 35 + row * 41;
+
+        if (!tileDrawn[i]) {
+          if (slot == 0) {
+            tft.fillRect(8, 34, 304, 168, TFT_BLACK);
+            for (int k = 0; k < MAX_SPORT_ITEMS; k++) tileDrawn[k] = false;
+          }
+          tft.fillRoundRect(x, y, 148, 37, 4, 0x2104);
+          tft.drawRoundRect(x, y, 148, 37, 4, TFT_DARKGREY);
+          tft.setTextColor(TFT_ORANGE, 0x2104);
+          tft.setTextSize(1);
+          tft.setCursor(x + 6, y + 4);
+          tft.printf("%s", sportItems[i].name);
+          tileDrawn[i] = true;
+          lastValStr[i].fill('\0');
+        }
+
+        char valBuf[24];
+        snprintf(valBuf, sizeof(valBuf), "%.*f %s", sportItems[i].decimals, sportItems[i].value, sportItems[i].unit);
+
+        if (strcmp(valBuf, lastValStr[i].data()) != 0) {
+          tft.setTextColor(TFT_WHITE, 0x2104);
+          tft.setTextSize(2);
+          tft.setCursor(x + 6, y + 17);
+          tft.printf("%-11s", valBuf);
+          strncpy(lastValStr[i].data(), valBuf, 23);
+        }
+
+        slot++;
+        if (slot >= 8) break;
+      }
+    }
+  } else {
+    tft.setTextSize(1);
+    int row = 0;
+    for (int i = 0; i < MAX_SPORT_ITEMS; i++) {
+      if (sportItems[i].active) {
+        int y = 38 + row * 20;
+        char rowBuf[64];
+        snprintf(rowBuf, sizeof(rowBuf), "%-10s Akt:%.*f  Min:%.*f  Max:%.*f",
+                 sportItems[i].name,
+                 sportItems[i].decimals, sportItems[i].value,
+                 sportItems[i].decimals, sportItems[i].minVal,
+                 sportItems[i].decimals, sportItems[i].maxVal);
+
+        tft.setTextColor(TFT_WHITE, TFT_BLACK);
+        tft.setCursor(6, y);
+        tft.printf("%-50s", rowBuf);
+
+        row++;
+        if (row >= 8) break;
+      }
+    }
+  }
+}
+
+void handleTouch() {
+  static uint32_t lastTouch = 0;
+  if (!ts.touched() || millis() - lastTouch < 220) return;
+
+  TS_Point p = ts.getPoint();
+  if (p.z < 350) return;
+  lastTouch = millis();
+
+  int x = map(p.x, 200, 3800, 0, 320);
+  int y = map(p.y, 240, 3800, 0, 240);
+
+  if (x > 200 && y < 32) {
+    currentView = (currentView == VIEW_TILES) ? VIEW_MINMAX : VIEW_TILES;
+    fullRedraw = true;
+    return;
+  }
+
+  if (y > 200 && x > 205) {
+    for (auto &item : sportItems) item.active = false;
+    sportFrameCount = 0;
+    fullRedraw = true;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(1);
+
+  // Exakt die Konfiguration aus deinem funktionierenden Monitor-Dump:
+  Serial2.setRxBufferSize(1024);
+  Serial2.begin(SPORT_BAUD, SERIAL_8N1, SPORT_RX_PIN, -1, false);
+  gpio_set_pull_mode((gpio_num_t)SPORT_RX_PIN, GPIO_PULLUP_ONLY);
+
+  fullRedraw = true;
+  drawUI();
+}
+
+void loop() {
+  processSnifferUart();
+  handleTouch();
+
+  static uint32_t lastDraw = 0;
+  if (millis() - lastDraw > 120) {
+    drawUI();
+    lastDraw = millis();
+  }
+}
