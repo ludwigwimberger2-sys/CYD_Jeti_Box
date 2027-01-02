@@ -61,8 +61,9 @@ bool sbusFrameLost = false;
 uint32_t sbusFrameCount = 0;
 
 // --- VARIABLEN SERIAL MONITOR & NMEA GPS ---
-const std::array<uint32_t, 4> monBauds = {9600, 57600, 115200, 100000};
-const std::array<const char*, 4> monLabels = {"9600 8N1", "57600 8N1", "115200 8N1", "100k 8E2 (SBUS)"};
+const std::array<uint32_t, 5> monBauds = {9600, 57600, 115200, 100000, 125000};
+const std::array<const char*, 5> monLabels = {"9600 8N1", "57600 8N1", "115200 8N1", "100k 8E2 (SBUS)", "125k 8N1 (EXBUS)"};
+
 uint8_t monBaudIdx = 2;
 bool monHexView = true;
 bool monGpsView = true;
@@ -70,6 +71,9 @@ uint32_t monByteCount = 0;
 std::array<char, 180> monPreview{};
 uint8_t monPreviewLen = 0;
 bool monPaused = false;
+bool monExBusPoll = false; // Solo-Poll im 125k-Monitor (Aus / An)
+
+
 
 std::array<char, 16> gpsLat = {"---"};
 std::array<char, 16> gpsLon = {"---"};
@@ -88,6 +92,7 @@ struct ExBusItem {
   float value = 0.0f;
   uint8_t decimals = 1;
 };
+
 
 #define MAX_EXBUS_ITEMS 16
 std::array<ExBusItem, MAX_EXBUS_ITEMS> exBusItems{};
@@ -519,6 +524,64 @@ void parseExBusTelemetry(const uint8_t *ex, uint8_t len) {
     }
   }
 }
+// =========================================================================
+// =========================================================================
+// ECHTE JETI EX-BUS CRC16 (REFLEKTIERT 0x8408, INIT 0x0000 -> LIEFERT 41 57!)
+// =========================================================================
+uint16_t calcExBusCrc16(const uint8_t *data, uint8_t len) {
+  uint16_t crc = 0;
+  for (uint8_t i = 0; i < len; i++) {
+    uint8_t d = data[i];
+    for (uint8_t j = 0; j < 8; j++) {
+      if ((crc ^ d) & 0x0001) crc = (crc >> 1) ^ 0x8408;
+      else                    crc >>= 1;
+      d >>= 1;
+    }
+  }
+  return crc;
+}
+
+// =========================================================================
+// ECHTER TRISTATE-TX FÜR EX-BUS SOLO-POLL (BLOCKIERT DEN SENSOR NICHT!)
+// =========================================================================
+void sendExBusTristatePoll() {
+  uint8_t exBusSync[24] = {
+    0x3E, 0x01, 0x18, 0x00, 0x31, 0x10,
+    0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E,
+    0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E,
+    0x00, 0x00
+  };
+  uint16_t crcSync = calcExBusCrc16(exBusSync, 22);
+  exBusSync[22] = crcSync & 0xFF;
+  exBusSync[23] = (crcSync >> 8) & 0xFF;
+
+  uint8_t exBusPoll[8] = { 0x3D, 0x01, 0x08, 0x00, 0x3A, 0x00, 0x00, 0x00 };
+  uint16_t crcPoll = calcExBusCrc16(exBusPoll, 6);
+  exBusPoll[6] = crcPoll & 0xFF;
+  exBusPoll[7] = (crcPoll >> 8) & 0xFF;
+
+  // 1. GPIO 17 kurz auf HIGH und mit UART2-TX verbinden
+  gpio_set_direction((gpio_num_t)SPORT_TX_PIN, GPIO_MODE_OUTPUT);
+  gpio_set_level((gpio_num_t)SPORT_TX_PIN, 1);
+  delayMicroseconds(50);
+  gpio_matrix_out(SPORT_TX_PIN, U2TXD_OUT_IDX, false, false);
+
+  // 2. Sync (0x3E) + Telemetrie-Request (0x3D) senden (dauert ~2,6 ms)
+  Serial2.write(exBusSync, sizeof(exBusSync));
+  Serial2.flush();
+  delayMicroseconds(200);
+  Serial2.write(exBusPoll, sizeof(exBusPoll));
+  Serial2.flush();
+
+  // 3. GPIO 17 SOFORT wieder komplett hochohmig (Tristate / Input) schalten,
+  //    bevor der Sensor nach 2000 us mit seiner 3B-Antwort beginnt!
+  gpio_matrix_out(SPORT_TX_PIN, SIG_GPIO_OUT_IDX, false, false);
+  gpio_set_direction((gpio_num_t)SPORT_TX_PIN, GPIO_MODE_INPUT);
+  gpio_set_pull_mode((gpio_num_t)SPORT_TX_PIN, GPIO_FLOATING);
+
+  // Eigenes Echo aus dem RX-Puffer leeren
+  while (Serial2.available()) Serial2.read();
+}
 
 void processExBusSerial() {
   static std::array<uint8_t, 64> ebBuf{};
@@ -526,26 +589,33 @@ void processExBusSerial() {
   static uint8_t expectedLen = 0;
   static uint32_t lastExBusPollMs = 0;
 
-  if (exBusActivePoll && (millis() - lastExBusPollMs >= 15)) {
+  if (exBusActivePoll && (millis() - lastExBusPollMs >= 20)) {
     lastExBusPollMs = millis();
 
-    // 1. Kompaktes Jeti EX Bus Kanal-Sync-Paket (0x3E, 8 Kanäle = 24 Bytes inkl. CRC16)
-    // Weckt Multi-Protokoll-Sensoren (wie PowerBox PBS-TC 250) beim Start für EX Bus auf!
-    const uint8_t exBusSync[24] = {
+    // 1. Gültiges 8-Kanal EX-Bus-Sync-Paket (0x3E, 24 Bytes mit echter CRC16)
+    uint8_t exBusSync[24] = {
       0x3E, 0x01, 0x18, 0x00, 0x31, 0x10,
       0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E,
       0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E, 0xDF, 0x2E,
-      0x35, 0x9B
+      0x00, 0x00
     };
-    // 2. Standard Jeti EX Bus Telemetrie-Request (0x3D, 8 Bytes inkl. CRC16)
-    const uint8_t exBusPoll[8] = { 0x3D, 0x01, 0x08, 0x00, 0x3A, 0x00, 0x41, 0x57 };
+    uint16_t crcSync = calcExBusCrc16(exBusSync, 22);
+    exBusSync[22] = crcSync & 0xFF;        // Low-Byte zuerst!
+    exBusSync[23] = (crcSync >> 8) & 0xFF; // High-Byte danach
+
+    // 2. Gültiger EX-Bus Telemetrie-Poll (0x3D, 8 Bytes mit echter CRC16)
+    uint8_t exBusPoll[8] = { 0x3D, 0x01, 0x08, 0x00, 0x3A, 0x00, 0x00, 0x00 };
+    uint16_t crcPoll = calcExBusCrc16(exBusPoll, 6);
+    exBusPoll[6] = crcPoll & 0xFF;
+    exBusPoll[7] = (crcPoll >> 8) & 0xFF;
 
     Serial2.write(exBusSync, sizeof(exBusSync));
     Serial2.flush();
-    delayMicroseconds(600);
+    delayMicroseconds(200); // Direkt innerhalb des 4-ms-Fensters von exbus.cpp!
     Serial2.write(exBusPoll, sizeof(exBusPoll));
     Serial2.flush();
   }
+
 
 
   while (Serial2.available()) {
@@ -572,8 +642,8 @@ void processExBusSerial() {
 
     ebBuf.at(ebIdx++) = b;
 
-    if (ebIdx == 3) {
-      expectedLen = b + 5; // Gesamtlänge inkl. Header & CRC
+     if (ebIdx == 3) {
+      expectedLen = b; // Gesamtlänge inklusive 0x3B-Header & 2B-CRC (0x1C = 28 Bytes!)
       if (expectedLen > ebBuf.size() || expectedLen < 12) {
         ebIdx = 0;
         continue;
@@ -661,10 +731,18 @@ gpsHasFix = false;
 // SERIAL MONITOR & SBUS DECODER
 // =========================================================================
 void processMonitorSerial() {
-static std::array<uint8_t, 25> sbusBuf{};
-static uint8_t sbusIdx = 0;
-static uint32_t lastSbusByteMs = 0;
-while (Serial2.available()) {
+  static std::array<uint8_t, 25> sbusBuf{};
+  static uint8_t sbusIdx = 0;
+  static uint32_t lastSbusByteMs = 0;
+  static uint32_t lastMonPollMs = 0;
+
+  if (!monPaused && monBaudIdx == 4 && monExBusPoll && (millis() - lastMonPollMs >= 25)) {
+    lastMonPollMs = millis();
+    sendExBusTristatePoll();
+  }
+
+  while (Serial2.available()) {
+
 uint8_t b = Serial2.read();
 if (monPaused) continue;
 Serial.write(b);
@@ -944,27 +1022,32 @@ fIdx = 0;
 void applySerial2Mode() {
 Serial2.end();
 delay(10);
+gpio_matrix_out(SPORT_TX_PIN, SIG_GPIO_OUT_IDX, false, false);
 gpio_reset_pin((gpio_num_t)SPORT_TX_PIN);
 gpio_set_direction((gpio_num_t)SPORT_TX_PIN, GPIO_MODE_INPUT);
 gpio_set_pull_mode((gpio_num_t)SPORT_TX_PIN, GPIO_FLOATING);
-if (currentMode == MODE_MONITOR) {
-uint32_t cfg = (monBaudIdx == 3) ? SERIAL_8E2 : SERIAL_8N1;
-bool invert = (monBaudIdx == 3);
-Serial2.begin(monBauds.at(monBaudIdx), cfg, JETI_PIN, -1, invert);
-gpio_set_pull_mode((gpio_num_t)JETI_PIN, invert ? GPIO_PULLDOWN_ONLY : GPIO_PULLUP_ONLY);
 
-  } else if (currentMode == MODE_EXBUS) {
-    gpio_reset_pin((gpio_num_t)SPORT_TX_PIN);
-    if (exBusActivePoll) {
-      Serial2.begin(125000, SERIAL_8N1, JETI_PIN, SPORT_TX_PIN, false);
-      // GPIO 17 auf echtes Open-Drain umschalten -> drückt KEINE 3,3V mehr gegen den Sensor!
-      gpio_set_direction((gpio_num_t)SPORT_TX_PIN, GPIO_MODE_INPUT_OUTPUT_OD);
-      gpio_set_pull_mode((gpio_num_t)SPORT_TX_PIN, GPIO_FLOATING);
-    } else {
+
+  if (currentMode == MODE_MONITOR) {
+    uint32_t cfg = (monBaudIdx == 3) ? SERIAL_8E2 : SERIAL_8N1;
+    bool invert = (monBaudIdx == 3);
+    int txPin = (monBaudIdx == 4) ? SPORT_TX_PIN : -1;
+    Serial2.begin(monBauds.at(monBaudIdx), cfg, JETI_PIN, txPin, invert);
+    if (monBaudIdx == 4) {
+      gpio_matrix_out(SPORT_TX_PIN, SIG_GPIO_OUT_IDX, false, false);
       gpio_set_direction((gpio_num_t)SPORT_TX_PIN, GPIO_MODE_INPUT);
       gpio_set_pull_mode((gpio_num_t)SPORT_TX_PIN, GPIO_FLOATING);
-      Serial2.begin(125000, SERIAL_8N1, JETI_PIN, -1, false);
     }
+    gpio_set_pull_mode((gpio_num_t)JETI_PIN, invert ? GPIO_PULLDOWN_ONLY : GPIO_PULLUP_ONLY);
+
+
+  } else if (currentMode == MODE_EXBUS) {
+    // UART2 mit TX-FIFO auf SPORT_TX_PIN starten, aber GPIO 17 sofort hochohmig entkoppeln!
+    Serial2.begin(125000, SERIAL_8N1, JETI_PIN, SPORT_TX_PIN, false);
+    gpio_matrix_out(SPORT_TX_PIN, SIG_GPIO_OUT_IDX, false, false);
+    gpio_set_direction((gpio_num_t)SPORT_TX_PIN, GPIO_MODE_INPUT);
+    gpio_set_pull_mode((gpio_num_t)SPORT_TX_PIN, GPIO_FLOATING);
+
     gpio_set_pull_mode((gpio_num_t)JETI_PIN, GPIO_PULLUP_ONLY);
     exBusFrameCount = 0;
     exBusPage = 0;
@@ -1142,9 +1225,10 @@ void drawUI() {
       tft.fillRoundRect(200, 34, 112, 32, 5, TFT_NAVY);
       tft.setTextColor(TFT_WHITE, TFT_NAVY);
       tft.setCursor(216, 46);
-      if (monBaudIdx == 3)                    tft.print("SBUS: 16 CH");
-      else if (monBaudIdx == 0 && monGpsView) tft.print("VIEW: GPS >");
-      else                                    tft.print(monHexView ? "VIEW: HEX >" : "VIEW: ASC >");
+    if (monBaudIdx == 3)                    tft.print("SBUS: 16 CH");
+    else if (monBaudIdx == 0 && monGpsView) tft.print("VIEW: GPS >");
+    else if (monBaudIdx == 4 && monExBusPoll) tft.print("EXB POLL:AN");
+    else                                    tft.print(monHexView ? "VIEW: HEX >" : "VIEW: ASC >");
 
       if (monBaudIdx == 3) {
         tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
@@ -1645,22 +1729,28 @@ if (currentMode == MODE_EXBUS && y > 200) {
 // 4. Modus 4: Serial Monitor, NMEA GPS & SBUS Buttons
 if (currentMode == MODE_MONITOR) {
 if (y >= 34 && y <= 68) {
-if (x < 196) {
-monBaudIdx = (monBaudIdx + 1) % 4;
-if (monBaudIdx == 0) monGpsView = true;
-applySerial2Mode();
-} else {
-monPreviewLen = 0;
-monPreview.fill('\0');
-if (monBaudIdx == 0) {
-if (monGpsView) { monGpsView = false; monHexView = false; }
-else if (!monHexView) { monHexView = true; }
-else { monGpsView = true; }
-} else {
-monHexView = !monHexView;
-}
-}
-fullRedraw = true;
+    if (x < 196) {
+      monBaudIdx = (monBaudIdx + 1) % 5;
+      if (monBaudIdx == 0) monGpsView = true;
+      if (monBaudIdx != 4) monExBusPoll = false;
+      applySerial2Mode();
+    } else {
+      monPreviewLen = 0;
+      monPreview.fill('\0');
+      if (monBaudIdx == 0) {
+        if (monGpsView) { monGpsView = false; monHexView = false; }
+        else if (!monHexView) { monHexView = true; }
+        else { monGpsView = true; }
+      } else if (monBaudIdx == 4) {
+        if (!monExBusPoll && monHexView) { monExBusPoll = true; }
+        else if (monExBusPoll && monHexView) { monHexView = false; }
+        else { monExBusPoll = false; monHexView = true; }
+      } else {
+        monHexView = !monHexView;
+      }
+    }
+    fullRedraw = true;
+
 } else if (y > 200) {
 if (x <= 205) {
 monPaused = !monPaused;
